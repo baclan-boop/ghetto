@@ -27,7 +27,10 @@ DEFAULTS = {
     "user": 0,     # кого отмечать в итогах, если у сервера не задан свой
     "guilds": {},  # id -> {channel, role, enabled, texts, last_auto, thread, user}
     "polls": {},   # id сообщения -> {guild, channel, ends}: опросы, ждущие итогов
+    "mail": {},    # номер -> {day, time, guild, channel, text, last}: сообщения по расписанию
+    "mail_id": 0,
 }
+DAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
 
 
 def allowed(i: discord.Interaction) -> bool:
@@ -61,6 +64,7 @@ class Bot(discord.Client):
         await self.tree.sync(guild=CONTROL)
         self.scheduler.start()
         self.results.start()
+        self.mailer.start()
 
     # ---------- настройки хранятся файлом в канале Discord ----------
     async def stored(self):
@@ -134,6 +138,47 @@ class Bot(discord.Client):
 
     def active(self):
         return [g for g, e in self.cfg["guilds"].items() if e["enabled"] and e["channel"]]
+
+    # ---------- сообщения по расписанию ----------
+    async def post(self, gid, mail) -> str:
+        guild = self.get_guild(int(gid))
+        if not guild:
+            return f"❌ `{gid}`: бота нет на этом сервере"
+        e = self.entry(gid)
+        channel = guild.get_channel(mail["channel"] or e["channel"])
+        if not channel:
+            return f"❌ {guild.name}: канал не настроен"
+        mention = f"<@&{e['role']}>" if e["role"] else ""
+        try:
+            await channel.send(mail["text"].replace("{роль}", mention),
+                               allowed_mentions=discord.AllowedMentions(roles=True, everyone=False))
+        except discord.HTTPException as ex:
+            return f"❌ {guild.name}: {ex.text}"
+        return f"✅ {guild.name} → #{channel.name}"
+
+    @tasks.loop(seconds=30)
+    async def mailer(self):
+        try:
+            now = datetime.now(ZoneInfo(self.cfg["tz"]))
+            today = now.date().isoformat()
+            for num, mail in list(self.cfg["mail"].items()):
+                h, m = map(int, mail["time"].split(":"))
+                start = now.replace(hour=h, minute=m, second=0, microsecond=0)
+                if (num not in self.cfg["mail"] or mail["day"] != now.weekday() or mail["last"] == today
+                        or not start <= now < start + timedelta(hours=3)):
+                    continue
+                mail["last"] = today
+                await self.save()  # отметка до отправки защищает от дублей
+                targets = [mail["guild"]] if mail["guild"] else self.active()
+                report = [await self.post(g, mail) for g in targets]
+                control = await self.fetch_channel(CONTROL_CHANNEL_ID)
+                await control.send((f"Сообщение №{num}:\n" + "\n".join(report or ["нет настроенных серверов"]))[:2000])
+        except Exception as ex:
+            print("mailer error:", repr(ex))
+
+    @mailer.before_loop
+    async def before_mailer(self):
+        await self.wait_until_ready()
 
     # ---------- итоги опросов ----------
     def track(self, gid, msg):
@@ -522,6 +567,71 @@ async def send_cmd(i: discord.Interaction, сервер: str = None):
         return await i.response.send_message("Нет настроенных серверов.", ephemeral=True)
     names = ", ".join(bot.get_guild(int(g)).name for g in targets if bot.get_guild(int(g)))
     await i.response.send_message(f"Отправить сейчас в: {names}?", view=Confirm(i.user.id, targets))
+
+
+class MailModal(discord.ui.Modal, title="Сообщение по расписанию"):
+    text = discord.ui.TextInput(label="Текст ({роль} = пинг роли сервера)",
+                                style=discord.TextStyle.paragraph, max_length=1900)
+
+    def __init__(self, mail):
+        super().__init__()
+        self.mail = mail
+
+    async def on_submit(self, i):
+        await i.response.defer()
+        now = datetime.now(ZoneInfo(bot.cfg["tz"]))
+        # если сегодняшнее время уже прошло, первая отправка будет через неделю
+        passed = self.mail["day"] == now.weekday() and self.mail["time"] < now.strftime("%H:%M")
+        bot.cfg["mail_id"] += 1
+        num = str(bot.cfg["mail_id"])
+        bot.cfg["mail"][num] = {**self.mail, "text": self.text.value,
+                                "last": now.date().isoformat() if passed else ""}
+        await bot.save()
+        await i.followup.send(f"Сохранено №{num}: {DAYS[self.mail['day']]} {self.mail['time']} ({bot.cfg['tz']})")
+
+
+@command("сообщение", "Еженедельное сообщение в заданный день и время (без опроса)")
+@app_commands.describe(день="День недели", время="ЧЧ:ММ", сервер="Пусто — во все включённые",
+                       канал="Пусто — канал из /настроить (выбор только вместе с сервером)")
+@app_commands.choices(день=[app_commands.Choice(name=d, value=n) for n, d in enumerate(DAYS)])
+@app_commands.autocomplete(сервер=ac_guild, канал=ac_channel)
+async def mail_cmd(i: discord.Interaction, день: int, время: str, сервер: str = None, канал: str = None):
+    try:
+        время = datetime.strptime(время, "%H:%M").strftime("%H:%M")
+    except ValueError:
+        return await i.response.send_message("Время в формате ЧЧ:ММ, например 18:30.", ephemeral=True)
+    g = None
+    if сервер:
+        g = await valid_guild(i, сервер)
+        if not g:
+            return
+    if канал and not (g and канал.isdigit() and isinstance(g.get_channel(int(канал)), discord.TextChannel)):
+        return await i.response.send_message("Выберите сервер и текстовый канал на нём.", ephemeral=True)
+    await i.response.send_modal(MailModal(
+        {"day": день, "time": время, "guild": сервер, "channel": int(канал or 0)}))
+
+
+@command("сообщения", "Список сообщений по расписанию")
+async def mail_list_cmd(i: discord.Interaction):
+    lines = []
+    for num, m in bot.cfg["mail"].items():
+        g = m["guild"] and bot.get_guild(int(m["guild"]))
+        where = (g.name if g else m["guild"]) if m["guild"] else "все включённые"
+        if m["channel"]:
+            where += f" <#{m['channel']}>"
+        short = " ".join(m["text"].split())[:80]
+        lines.append(f"**№{num}** {DAYS[m['day']]} {m['time']} → {where}: {short}")
+    await i.response.send_message("\n".join(lines)[:2000] or "Сообщений нет.", allowed_mentions=NO_PING)
+
+
+@command("удалить_сообщение", "Удалить сообщение из расписания")
+@app_commands.describe(номер="Номер из /сообщения")
+async def mail_delete_cmd(i: discord.Interaction, номер: int):
+    await i.response.defer()
+    if not bot.cfg["mail"].pop(str(номер), None):
+        return await i.followup.send("Нет сообщения с таким номером.")
+    await bot.save()
+    await i.followup.send(f"Сообщение №{номер} удалено.")
 
 
 async def close_polls(gid) -> str:
