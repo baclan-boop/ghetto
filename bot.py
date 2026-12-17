@@ -350,4 +350,34 @@ async def send_cmd(i: discord.Interaction, сервер: str = None):
     await i.response.send_message(f"Отправить сейчас в: {names}?", view=Confirm(i.user.id, targets))
 
 
+async def close_polls(gid) -> str:
+    """Завершает все открытые опросы бота в настроенном канале сервера."""
+    guild = bot.get_guild(int(gid))
+    channel = guild and guild.get_channel(bot.entry(gid)["channel"])
+    if not channel:
+        return f"❌ `{gid}`: сервер или канал недоступен"
+    count = 0
+    try:
+        async for m in channel.history(limit=200):
+            if (m.author.id == bot.user.id and m.poll and m.poll.expires_at
+                    and m.poll.expires_at > discord.utils.utcnow()):
+                await m.end_poll()
+                count += 1
+    except discord.HTTPException as ex:
+        return f"❌ {guild.name}: {ex.text}"
+    return f"✅ {guild.name}: закрыто опросов: {count}"
+
+
+@command("закрыть", "Досрочно завершить голосование")
+@app_commands.describe(сервер="Пусто — во всех настроенных")
+@app_commands.autocomplete(сервер=ac_guild)
+async def close_cmd(i: discord.Interaction, сервер: str = None):
+    if сервер and not await valid_guild(i, сервер):
+        return
+    await i.response.defer()
+    targets = [сервер] if сервер else [g for g, e in bot.cfg["guilds"].items() if e["channel"]]
+    report = [await close_polls(g) for g in targets]
+    await i.followup.send("\n".join(report) or "Нет настроенных серверов.")
+
+
 bot.run(TOKEN)
