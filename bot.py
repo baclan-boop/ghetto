@@ -24,7 +24,9 @@ DEFAULTS = {
         "yes": "Требуется",
         "no": "Не требуется",
     },
-    "guilds": {},  # id -> {channel, role, enabled, texts, last_auto}
+    "user": 0,     # кого отмечать в итогах, если у сервера не задан свой
+    "guilds": {},  # id -> {channel, role, enabled, texts, last_auto, thread, user}
+    "polls": {},   # id сообщения -> {guild, channel, ends}: опросы, ждущие итогов
 }
 
 
@@ -58,6 +60,7 @@ class Bot(discord.Client):
         await self.load()
         await self.tree.sync(guild=CONTROL)
         self.scheduler.start()
+        self.results.start()
 
     # ---------- настройки хранятся файлом в канале Discord ----------
     async def stored(self):
@@ -116,14 +119,129 @@ class Bot(discord.Client):
                 note = " (⚠️ роль не получит уведомление: нет права упоминать)"
         try:
             content, poll = self.build(gid)
-            await channel.send(content, poll=poll,
-                               allowed_mentions=discord.AllowedMentions(roles=True, everyone=False))
+            msg = await channel.send(content, poll=poll,
+                                     allowed_mentions=discord.AllowedMentions(roles=True, everyone=False))
         except discord.HTTPException as ex:
             return f"❌ {guild.name}: {ex.text}"
+        self.track(gid, msg)
+        try:
+            await self.save()
+        except discord.HTTPException as ex:
+            note += f" (⚠️ не удалось сохранить опрос для итогов: {ex.text})"
+        if not e.get("thread"):
+            note += " (⚠️ ветка для итогов не задана)"
         return f"✅ {guild.name} → #{channel.name}{note}"
 
     def active(self):
         return [g for g, e in self.cfg["guilds"].items() if e["enabled"] and e["channel"]]
+
+    # ---------- итоги опросов ----------
+    def track(self, gid, msg):
+        ends = msg.poll.expires_at or discord.utils.utcnow() + msg.poll.duration
+        self.cfg["polls"][str(msg.id)] = {
+            "guild": str(gid), "channel": msg.channel.id, "ends": ends.timestamp()}
+
+    async def adopt(self):
+        """Берёт на учёт ещё идущие опросы, отправленные до обновления бота."""
+        added = 0
+        for gid, e in list(self.cfg["guilds"].items()):
+            guild = self.get_guild(int(gid))
+            channel = guild and guild.get_channel(e["channel"])
+            if not channel:
+                continue
+            try:
+                async for m in channel.history(limit=200):
+                    if (m.author.id == self.user.id and m.poll and m.poll.expires_at
+                            and m.poll.expires_at > discord.utils.utcnow()
+                            and str(m.id) not in self.cfg["polls"]):
+                        self.track(gid, m)
+                        added += 1
+            except discord.HTTPException as ex:
+                print("adopt error:", gid, repr(ex))
+        if added:
+            await self.save()
+
+    def summary(self, gid, poll, user_id):
+        guild = self.get_guild(int(gid))
+        answers = poll.answers
+        best = max((a.vote_count for a in answers), default=0)
+        leaders = [a.text for a in answers if a.vote_count == best]
+        if not best:
+            verdict = "никто не проголосовал"
+        elif len(leaders) > 1:
+            verdict = "ничья"
+        else:
+            verdict = leaders[0]
+        lines = [f"<@{user_id}>"] if user_id else []
+        lines.append(f"📊 **Итоги опроса: {guild.name if guild else gid}**")
+        lines.append(f"> {poll.question}")
+        lines += [f"{a.emoji or '•'} {a.text}: **{a.vote_count}**" for a in answers]
+        lines.append(f"Итог: **{verdict}**")
+        return "\n".join(lines)
+
+    async def warn_once(self, info, text):
+        if info.get("warned") == text:
+            return
+        control = await self.fetch_channel(CONTROL_CHANNEL_ID)
+        await control.send(f"⚠️ {text}", allowed_mentions=NO_PING)
+        info["warned"] = text
+        await self.save()
+
+    async def report_poll(self, mid, info):
+        now = discord.utils.utcnow().timestamp()
+        gid = info["guild"]
+        guild = self.get_guild(int(gid))
+        name = guild.name if guild else gid
+        try:
+            channel = await self.fetch_channel(info["channel"])
+            msg = await channel.fetch_message(int(mid))
+        except discord.NotFound:
+            await self.warn_once(info, f"{name}: сообщение с опросом удалено, итогов не будет")
+            self.cfg["polls"].pop(mid, None)
+            return await self.save()
+        except discord.Forbidden:
+            return await self.warn_once(info, f"{name}: нет доступа к опросу, не могу получить итоги")
+        if not msg.poll:
+            return
+        # ждём, пока Discord окончательно подсчитает голоса (но не дольше 10 минут)
+        ends = msg.poll.expires_at.timestamp() if msg.poll.expires_at else info["ends"]
+        if not msg.poll.is_finalised() and now < ends + 600:
+            return
+
+        e = self.entry(gid)
+        if not e.get("thread"):
+            return await self.warn_once(info, f"{name}: опрос завершён, но ветка для итогов не задана "
+                                              "(/настроить). Отправлю, как только зададите")
+        user_id = e.get("user") or self.cfg["user"]
+        try:
+            thread = await self.fetch_channel(e["thread"])
+            if not isinstance(thread, discord.Thread) or thread.guild.id != CONTROL_GUILD_ID:
+                return await self.warn_once(info, f"{name}: указанный ID не является веткой этого сервера")
+            await thread.send(self.summary(gid, msg.poll, user_id), allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=[discord.Object(id=user_id)] if user_id else False))
+        except discord.HTTPException as ex:
+            return await self.warn_once(info, f"{name}: не смог отправить итоги в ветку: {ex.text}")
+        self.cfg["polls"].pop(mid, None)
+        await self.save()
+
+    @tasks.loop(seconds=30)
+    async def results(self):
+        now = discord.utils.utcnow().timestamp()
+        for mid, info in list(self.cfg["polls"].items()):
+            if info["ends"] > now:
+                continue
+            try:
+                await self.report_poll(mid, info)
+            except Exception as ex:
+                print("results error:", mid, repr(ex))
+
+    @results.before_loop
+    async def before_results(self):
+        await self.wait_until_ready()
+        try:
+            await self.adopt()
+        except Exception as ex:
+            print("adopt error:", repr(ex))
 
     @tasks.loop(seconds=30)
     async def scheduler(self):
@@ -191,16 +309,43 @@ async def ac_role(i, current: str):
     return pick([("без упоминания", 0)] + [(r.name, r.id) for r in g.roles[1:]], current)
 
 
+async def ac_thread(i, current: str):
+    if not allowed(i):
+        return []
+    return pick([("не отправлять", 0)] + [(f"{t.parent.name if t.parent else '?'} → {t.name}", t.id)
+                                          for t in i.guild.threads], current)
+
+
+async def find_thread(value):
+    """Ветка управляющего сервера по ID (в том числе архивная) или None."""
+    try:
+        t = await bot.fetch_channel(int(value))
+    except (ValueError, discord.HTTPException, discord.InvalidData):
+        return None
+    return t if isinstance(t, discord.Thread) and t.guild.id == CONTROL_GUILD_ID else None
+
+
+def parse_user(value):
+    """ID или упоминание пользователя -> число; 0 — сбросить; None — ошибка."""
+    value = value.strip().removeprefix("<@").removeprefix("!").removesuffix(">")
+    if value == "0":
+        return 0
+    return int(value) if value.isdigit() and 17 <= len(value) <= 20 else None
+
+
 async def valid_guild(i, value):
     if value.isdigit() and int(value) != CONTROL_GUILD_ID and bot.get_guild(int(value)):
         return bot.get_guild(int(value))
     await i.response.send_message("Выберите сервер из списка.", ephemeral=True)
 
 
-@command("настроить", "Канал и роль для сервера")
-@app_commands.describe(сервер="Целевой сервер", канал="Канал или его ID", роль="Роль или её ID, 0 — без пинга")
-@app_commands.autocomplete(сервер=ac_guild, канал=ac_channel, роль=ac_role)
-async def setup_cmd(i: discord.Interaction, сервер: str, канал: str = None, роль: str = None):
+@command("настроить", "Канал, роль, ветка итогов и отмечаемый пользователь для сервера")
+@app_commands.describe(сервер="Целевой сервер", канал="Канал или его ID", роль="Роль или её ID, 0 — без пинга",
+                       ветка="Ветка этого сервера для итогов или её ID, 0 — убрать",
+                       пользователь="ID, кого отмечать в итогах, 0 — брать общий")
+@app_commands.autocomplete(сервер=ac_guild, канал=ac_channel, роль=ac_role, ветка=ac_thread)
+async def setup_cmd(i: discord.Interaction, сервер: str, канал: str = None, роль: str = None,
+                    ветка: str = None, пользователь: str = None):
     g = await valid_guild(i, сервер)
     if not g:
         return
@@ -208,14 +353,40 @@ async def setup_cmd(i: discord.Interaction, сервер: str, канал: str =
         return await i.response.send_message("Такого текстового канала на сервере нет.", ephemeral=True)
     if роль is not None and not (роль == "0" or (роль.isdigit() and g.get_role(int(роль)))):
         return await i.response.send_message("Такой роли на сервере нет.", ephemeral=True)
+    user_id = None if пользователь is None else parse_user(пользователь)
+    if пользователь is not None and user_id is None:
+        return await i.response.send_message("ID пользователя — это число из 17–20 цифр.", ephemeral=True)
     await i.response.defer()
+    if ветка is not None and ветка != "0" and not await find_thread(ветка):
+        return await i.followup.send("Ветка не найдена на этом сервере или у бота нет к ней доступа.")
     e = bot.entry(g.id)
     if канал is not None:
         e["channel"] = int(канал)
     if роль is not None:
         e["role"] = int(роль)
+    if ветка is not None:
+        e["thread"] = int(ветка)
+    if user_id is not None:
+        e["user"] = user_id
     await bot.save()
-    await i.followup.send(f"Сохранено **{g.name}**: канал <#{e['channel']}>, роль `{e['role']}`")
+    thread = f"<#{e['thread']}>" if e.get("thread") else "не задана"
+    user = e.get("user") or bot.cfg["user"]
+    await i.followup.send(f"Сохранено **{g.name}**: канал <#{e['channel']}>, роль `{e['role']}`, "
+                          f"ветка {thread}, отмечать {f'<@{user}>' if user else 'никого'}",
+                          allowed_mentions=NO_PING)
+
+
+@command("отмечать", "Общий пользователь для отметки в итогах (если у сервера не задан свой)")
+@app_commands.describe(пользователь="ID пользователя, 0 — никого")
+async def user_cmd(i: discord.Interaction, пользователь: str):
+    user_id = parse_user(пользователь)
+    if user_id is None:
+        return await i.response.send_message("ID пользователя — это число из 17–20 цифр.", ephemeral=True)
+    await i.response.defer()
+    bot.cfg["user"] = user_id
+    await bot.save()
+    await i.followup.send(f"В итогах отмечать: {f'<@{user_id}>' if user_id else 'никого'}",
+                          allowed_mentions=NO_PING)
 
 
 @command("включить", "Включить или выключить субботнюю рассылку для сервера")
@@ -306,9 +477,12 @@ async def status_cmd(i: discord.Interaction):
             lines.append(f"⚪ {g.name}: не настроен")
             continue
         role = g.get_role(e["role"])
+        thread = f"<#{e['thread']}>" if e.get("thread") else "нет"
+        user = e.get("user") or bot.cfg["user"]
         lines.append(f"{'🟢' if e['enabled'] else '🔴'} {g.name}: <#{e['channel']}>, "
                      f"роль {role.name if role else 'нет'} (`{e['role']}`), "
-                     f"текст {'свой' if e['texts'] else 'общий'}")
+                     f"текст {'свой' if e['texts'] else 'общий'}, "
+                     f"итоги: {thread}, отметка: {f'<@{user}>' if user else 'нет'}")
     await i.response.send_message("\n".join(lines)[:2000], allowed_mentions=NO_PING)
 
 
@@ -361,7 +535,10 @@ async def close_polls(gid) -> str:
         async for m in channel.history(limit=200):
             if (m.author.id == bot.user.id and m.poll and m.poll.expires_at
                     and m.poll.expires_at > discord.utils.utcnow()):
+                if str(m.id) not in bot.cfg["polls"]:
+                    bot.track(gid, m)
                 await m.end_poll()
+                bot.cfg["polls"][str(m.id)]["ends"] = discord.utils.utcnow().timestamp()
                 count += 1
     except discord.HTTPException as ex:
         return f"❌ {guild.name}: {ex.text}"
@@ -377,6 +554,7 @@ async def close_cmd(i: discord.Interaction, сервер: str = None):
     await i.response.defer()
     targets = [сервер] if сервер else [g for g, e in bot.cfg["guilds"].items() if e["channel"]]
     report = [await close_polls(g) for g in targets]
+    await bot.save()
     await i.followup.send("\n".join(report) or "Нет настроенных серверов.")
 
 
